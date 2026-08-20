@@ -4414,9 +4414,9 @@ class ProxyException(Exception):
         )
         self.code = self.code if keep_status else proxy_exception_status_code(reported_message, self.code)
 
-    def to_dict(self) -> dict:
+    def to_dict(self) -> dict[str, object]:
         """Converts the ProxyException instance to a dictionary."""
-        error_dict: Final[dict[str, str | dict | None]] = {
+        error_dict: Final[dict[str, object]] = {
             "message": self.message,
             "type": self.type,
             "param": self.param,
