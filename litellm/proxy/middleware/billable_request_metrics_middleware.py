@@ -24,6 +24,7 @@ from starlette.requests import Request
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from litellm._logging import verbose_proxy_logger
+from litellm.proxy.db.exception_handler import PrismaDBExceptionHandler
 from litellm.rust_bridge._rust import billable_route_management_call_prefix, classify_billable_route
 
 
@@ -219,17 +220,30 @@ class BillableRequestMetricsMiddleware:
                 model_id = _extract_model_id(response_start.get("headers", []))
             await send(message)
 
-        await self.app(scope, receive, send_wrapper)
+        def record_gateway_request(counted: tuple[BillableCategory, str], response_status: int) -> None:
+            if sink is None:
+                return
+            category, route = counted
+            try:
+                sink.record(category=category, route=route, status_code=response_status)
+            except Exception:  # noqa: BLE001 -- metering must never fail a request that was already served
+                verbose_proxy_logger.warning("gateway request metering failed for %s", route, exc_info=True)
+
+        try:
+            await self.app(scope, receive, send_wrapper)
+        except Exception as error:
+            failed: Final = relayed_classification(classification, relay_prefix, scope)
+            if sink is not None and failed is not None:
+                record_gateway_request(
+                    failed, status_code or (503 if PrismaDBExceptionHandler.is_database_outage_in_chain(error) else 500)
+                )
+            raise
 
         counted: Final = relayed_classification(classification, relay_prefix, scope)
         if counted is None:
             return
+        record_gateway_request(counted, status_code)
         category, route = counted
-        if sink is not None:
-            try:
-                sink.record(category=category, route=route, status_code=status_code)
-            except Exception:  # noqa: BLE001 -- metering must never fail a request that was already served
-                verbose_proxy_logger.warning("gateway request metering failed for %s", route, exc_info=True)
 
         if recorder is not None and 200 <= status_code < 300:
             try:

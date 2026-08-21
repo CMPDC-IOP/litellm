@@ -12,19 +12,23 @@ import threading
 from datetime import datetime, timezone
 from itertools import chain
 from typing import Final, List, Optional, Tuple
+from unittest.mock import AsyncMock
 
 import pytest
 from fastapi import FastAPI
 from fastapi.routing import APIRoute
 from starlette.applications import Starlette
+from starlette.background import BackgroundTask
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 from starlette.routing import BaseRoute, Match, Route
 from starlette.testclient import TestClient
+from starlette.types import Receive, Scope, Send
 
 from litellm.constants import OPENSEARCH_PASS_THROUGH_ROUTE_PREFIX
 from litellm.proxy._types import LiteLLMRoutes
+from litellm.proxy.db.db_lookup_gate import DBLookupDeadlineExceeded
 from litellm.proxy.db.gateway_request_tracking import GatewayRequestAccumulator
 from litellm.proxy.middleware.billable_request_metrics_middleware import (
     BillableCategory,
@@ -196,6 +200,12 @@ def test_classify_billable(path: str, expected: Tuple[BillableCategory, str]):
     assert classify_billable_request(path) == expected
 
 
+@pytest.mark.parametrize("path", ("/search/web-search", "/v1/search/web-search", "/v1/search/embeddings/"))
+def test_classify_named_search_routes_into_one_search_bucket(path: str) -> None:
+    assert classify_billable_request(path) == (BillableCategory.LLM, "/search")
+    assert classify_billable_request(path, "GET") is None
+
+
 @pytest.mark.parametrize(
     "path",
     [
@@ -207,6 +217,9 @@ def test_classify_billable(path: str, expected: Tuple[BillableCategory, str]):
         "/v1/models",
         "/key/generate",
         "/v1/files",
+        "/v1/search/web-search/history",
+        "/admin/search/web-search",
+        "/v1/search_tools/web-search",
         # tokenization helper, not an inference call
         "/v1/messages/count_tokens",
         # OpenAI Assistants thread messages write no SpendLogs row
@@ -744,6 +757,62 @@ def test_sink_records_failures_that_billing_ignores(status_code: int):
     assert recorder.calls == []
 
 
+@pytest.mark.parametrize(
+    ("started_status", "error", "expected_status"),
+    (
+        (None, RuntimeError("synthetic handler failure"), 500),
+        (None, ConnectionError("provider connection failed"), 500),
+        (None, DBLookupDeadlineExceeded("request metadata", 5), 503),
+        (200, RuntimeError("synthetic background failure"), 200),
+    ),
+)
+def test_sink_records_unhandled_exception_without_changing_status_or_billing(
+    started_status: int | None, error: Exception, expected_status: int
+) -> None:
+    from litellm.proxy.proxy_server import otel_unhandled_exception_handler
+
+    sink, recorder = FakeSink(), FakeRecorder()
+
+    def fail() -> None:
+        raise error
+
+    async def handler(_request: Request) -> Response:
+        if started_status is None:
+            raise error
+        return JSONResponse({}, status_code=started_status, background=BackgroundTask(fail))
+
+    app: Final = Starlette(
+        routes=[Route("/v1/chat/completions", handler, methods=["POST"])],
+        exception_handlers={Exception: otel_unhandled_exception_handler},
+    )
+    app.add_middleware(BillableRequestMetricsMiddleware, recorder=recorder, sink=sink)
+    with pytest.raises(type(error)) as caught:
+        TestClient(app).post("/v1/chat/completions")
+
+    assert caught.value is error
+    assert sink.calls == [
+        {"category": BillableCategory.LLM, "route": "/chat/completions", "status_code": expected_status}
+    ]
+    assert recorder.calls == []
+
+
+@pytest.mark.asyncio
+async def test_cancellation_does_not_record_an_http_500() -> None:
+    sink, recorder = FakeSink(), FakeRecorder()
+    cancelled: Final = asyncio.CancelledError("synthetic cancellation")
+
+    async def inner(_scope: Scope, _receive: Receive, _send: Send) -> None:
+        raise cancelled
+
+    middleware: Final = BillableRequestMetricsMiddleware(inner, recorder=recorder, sink=sink)
+    with pytest.raises(asyncio.CancelledError) as caught:
+        await middleware({"type": "http", "path": "/v1/chat/completions", "method": "POST"}, AsyncMock(), AsyncMock())
+
+    assert caught.value is cancelled
+    assert sink.calls == []
+    assert recorder.calls == []
+
+
 def test_sink_runs_when_billing_recorder_is_absent():
     """The OSS case. Billing is license-gated; the SGR dashboard is not, so an
     absent recorder must not switch off the sink."""
@@ -760,10 +829,12 @@ def test_billing_recorder_still_2xx_only_when_sink_present():
     assert len(sink.calls) == 1
 
 
-def _relay_app(sink: FakeSink, path: str, *, rewrites_the_path: bool) -> Starlette:
+def _relay_app(sink: FakeSink, path: str, *, rewrites_the_path: bool, fails: bool = False) -> Starlette:
     async def relay(request: Request) -> Response:
         if rewrites_the_path:
             mark_model_group_relay(request)
+        if fails:
+            raise RuntimeError("relay failure")
         return JSONResponse({}, status_code=200)
 
     app: Final = Starlette(routes=[Route(path, relay, methods=["POST"])])
@@ -786,6 +857,17 @@ def test_a_management_path_counts_only_when_a_model_group_relay_rewrote_it(
     sink: Final = FakeSink()
     TestClient(_relay_app(sink, path, rewrites_the_path=rewrites_the_path)).post(path)
     assert [call["route"] for call in sink.calls] == recorded_routes
+
+
+@pytest.mark.parametrize("relayed", [True, False])
+def test_failed_management_path_counts_only_a_model_group_relay(relayed: bool) -> None:
+    sink: Final = FakeSink()
+    path: Final = "/azure/openai/files"
+    app: Final = _relay_app(sink, path, rewrites_the_path=relayed, fails=True)
+    with pytest.raises(RuntimeError, match="relay failure"):
+        TestClient(app).post(path)
+    expected: Final = [{"category": BillableCategory.LLM, "route": "/azure", "status_code": 500}] if relayed else []
+    assert sink.calls == expected
 
 
 def test_sink_ignores_non_billable_paths():
