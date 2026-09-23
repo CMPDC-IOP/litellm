@@ -1366,6 +1366,7 @@ class AnthropicMessagesHandler(BaseTranslation):
             keep_cache_control=keep_cache_control,
             keep_tool_errors=keep_tool_errors,
             only_claude_code_billing_fields=True,
+            render_tool_error_text=False,
         ).translate_anthropic_to_openai(
             anthropic_message_request=cast(
                 AnthropicMessagesRequest,
