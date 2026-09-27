@@ -3446,9 +3446,12 @@ def _turn_stored_in_full(response_id: str, turn_input: list[dict[str, str]], ans
     }
 
 
-_NOTES_DATA_URL: Final = "data:text/plain;base64," + base64.b64encode(
-    "".join(f"Note {number}: Project Heron ships on Friday.\n" for number in range(200)).encode()
-).decode()
+_NOTES_DATA_URL: Final = (
+    "data:text/plain;base64,"
+    + base64.b64encode(
+        "".join(f"Note {number}: Project Heron ships on Friday.\n" for number in range(200)).encode()
+    ).decode()
+)
 _PNG_DATA_URL: Final = "data:image/png;base64," + base64.b64encode(bytes(range(256)) * 12).decode()
 
 
@@ -3495,9 +3498,10 @@ async def test_previous_response_on_bedrock_converse_after_a_file_spend_logs_sto
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
     response_id, stored = _bedrock_turn_stored_through_spend_logs(file_part)
 
-    with patch("litellm.proxy.proxy_server.prisma_client", SimpleNamespace(db=stored)), respx.mock(
-        assert_all_called=False
-    ) as router:
+    with (
+        patch("litellm.proxy.proxy_server.prisma_client", SimpleNamespace(db=stored)),
+        respx.mock(assert_all_called=False) as router,
+    ):
         bedrock: Final = router.post(url__regex=r"https://bedrock-runtime\..*").mock(
             return_value=httpx.Response(200, json={})
         )
@@ -3515,6 +3519,7 @@ async def test_previous_response_on_bedrock_converse_after_a_file_spend_logs_sto
     assert refusal.value.status_code == 400
     assert "previous_response_id" in refusal.value.message
     assert not bedrock.called
+
 
 _CODE_WORD_TURN: Final = [{"role": "user", "content": "My code word is PLUM-42. Reply with OK only."}]
 
@@ -4505,7 +4510,12 @@ def test_a_stored_turn_that_offered_remote_mcp_replays_no_thinking_once_the_spen
             "input": [
                 {"role": "user", "content": "Search, then read the wiki and compare."},
                 {"type": "reasoning", "id": "rs_1", "summary": [], "encrypted_content": json.dumps(search_blocks)},
-                {"type": "web_search_call", "id": "srvtoolu_1", "status": "completed", "action": {"type": "search", "query": "litellm"}},
+                {
+                    "type": "web_search_call",
+                    "id": "srvtoolu_1",
+                    "status": "completed",
+                    "action": {"type": "search", "query": "litellm"},
+                },
                 {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "Found it."}]},
                 {"type": "reasoning", "id": "rs_2", "summary": [], "encrypted_content": json.dumps(answer_blocks)},
                 {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "Compared."}]},
@@ -4570,3 +4580,76 @@ def test_a_stored_turn_keeps_its_hosted_search_result_once_the_spend_log_cut_ano
         (None, [search_result]),
         (None, []),
     ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("model", "provider"),
+    (("anthropic/claude-sonnet-5-5", "anthropic"), ("us.anthropic.claude-opus-5-6", "bedrock")),
+)
+async def test_previous_response_keeps_native_search_context_and_proxy_search_results(
+    monkeypatch: pytest.MonkeyPatch, model: str, provider: str
+) -> None:
+    response_id: Final = "chatcmpl-search-history"
+    native_search: Final = {
+        "id": "ws_native_search",
+        "type": "web_search_call",
+        "status": "completed",
+        "action": {"type": "search", "query": "native query"},
+    }
+    proxy_search: Final = {
+        "id": "ws_proxy_search",
+        "type": "web_search_call",
+        "status": "completed",
+        "action": {"type": "search", "query": "proxy query"},
+        "provider_specific_fields": {"search_result": "Saved proxy evidence"},
+    }
+    legacy_search: Final = {
+        "id": "ws_legacy_search",
+        "type": "web_search_call",
+        "status": "completed",
+        "provider_specific_fields": {"search_result": "Saved legacy evidence"},
+    }
+    stored: Final = _StoredSpendLogs(
+        (
+            {
+                "request_id": response_id,
+                "session_id": "session-search-history",
+                "proxy_server_request": {"input": "Find evidence"},
+                "response": {
+                    "object": "response",
+                    "output": [
+                        {"role": "assistant", "content": "Found evidence", "type": "message"},
+                        native_search,
+                        proxy_search,
+                        legacy_search,
+                    ],
+                },
+            },
+        )
+    )
+    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", SimpleNamespace(db=stored))
+
+    restored: Final = await LiteLLMCompletionResponsesConfig.async_responses_api_session_handler(
+        previous_response_id=response_id,
+        litellm_completion_request={
+            "model": model,
+            "custom_llm_provider": provider,
+            "messages": [{"role": "user", "content": "Continue"}],
+        },
+        instructions=None,
+    )
+
+    messages: Final = restored["messages"]
+    assert isinstance(messages, list)
+    assert [message["role"] for message in messages] == ["user", "assistant", "tool", "user"]
+    assert [call["id"] for call in messages[1]["tool_calls"]] == [proxy_search["id"]]
+    assert "Hosted web search:" in str(messages[1]["content"])
+    assert native_search["id"] in str(messages[1]["content"])
+    assert legacy_search in tuple(
+        json.loads(part["text"].removeprefix("Hosted web search: "))
+        for part in messages[1]["content"]
+        if part["text"].startswith("Hosted web search: ")
+    )
+    assert messages[2]["tool_call_id"] == proxy_search["id"]
+    assert json.loads(messages[2]["content"]) == proxy_search

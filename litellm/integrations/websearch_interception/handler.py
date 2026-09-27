@@ -328,7 +328,7 @@ def _providers_verified_to_answer_without_search(api_surface: str) -> frozenset[
     return _PROVIDERS_VERIFIED_TO_ANSWER_WITHOUT_SEARCH
 
 
-_SEARCH_LIMIT_REACHED: Final = SearchFailed(
+SEARCH_LIMIT_REACHED: Final = SearchFailed(
     error_code="max_uses_exceeded",
     message=(
         "this turn has used its maximum number of web searches (max_uses_exceeded). "
@@ -696,12 +696,14 @@ def _with_web_search_options_as_a_web_search_tool(
     }
 
 
-def _uses_native_messages_streaming(
+def _uses_live_search_streaming(
     model: str,
     kwargs: Mapping[str, object],
     call_type: CallTypes | None,
     custom_llm_provider: str,
 ) -> bool:
+    if custom_llm_provider == "hosted_vllm":
+        return call_type != CallTypes.completion
     if call_type != CallTypes.anthropic_messages:
         return False
     from litellm.llms.anthropic.messages.native.handler import serves_messages_natively
@@ -815,7 +817,7 @@ class WebSearchInterceptionLogger(CustomLogger):
         auto_choice: str | Mapping[str, str],
     ) -> object:
         match tool_choice:
-            case "required" | {"type": "any"}:
+            case "required" | {"type": "any" | "required"}:
                 return _auto_keeping_parallel_tool_use_limit(tool_choice, auto_choice)
             case _ if is_allowed_tools_tool_choice(tool_choice):
                 return allowed_tools_tool_choice_in_auto_mode(tool_choice)
@@ -856,6 +858,16 @@ class WebSearchInterceptionLogger(CustomLogger):
                 "tools": [dict(tool) for tool in remaining_tools],
                 "tool_choice": cls._tool_choice_within(remaining_choice, remaining_tools, auto_choice),
             }
+        )
+
+    @classmethod
+    def final_chat_followup_tool_params(
+        cls, tools: object, tool_choice: object, *, accepts_no_tools_choice: bool = True
+    ) -> Mapping[str, object]:
+        return _without_tool_only_chat_params(
+            cls._final_followup_tool_params(
+                tools, tool_choice, is_web_search_tool_chat_completion, "none", "auto", accepts_no_tools_choice
+            )
         )
 
     async def try_short_circuit_search(
@@ -1042,7 +1054,13 @@ class WebSearchInterceptionLogger(CustomLogger):
             return None
 
         if call_type in (CallTypes.responses, CallTypes.aresponses):
-            return self._convert_responses_tools(kwargs=kwargs, tools=tools)
+            return self._convert_responses_tools(
+                kwargs=kwargs,
+                tools=tools,
+                streaming_bridge=custom_llm_provider == "hosted_vllm"
+                and call_type == CallTypes.aresponses
+                and kwargs.get("use_chat_completions_api") is True,
+            )
 
         is_search_tool: Final = (
             is_chat_completion_request_web_search_tool if call_type == CallTypes.acompletion else is_web_search_tool
@@ -1085,7 +1103,7 @@ class WebSearchInterceptionLogger(CustomLogger):
 
         if kwargs.get("stream") and not (
             self.live_streaming
-            and _uses_native_messages_streaming(
+            and _uses_live_search_streaming(
                 model=call_kwargs_view["model"],
                 kwargs=converted_kwargs,
                 call_type=call_type,
@@ -1128,7 +1146,7 @@ class WebSearchInterceptionLogger(CustomLogger):
         return True
 
     def _convert_responses_tools(
-        self, kwargs: Mapping[str, object], tools: Sequence[dict[str, object]]
+        self, kwargs: Mapping[str, object], tools: Sequence[dict[str, object]], streaming_bridge: bool = False
     ) -> dict[str, object] | None:
         """Convert Responses API web search tools to the LiteLLM standard function tool."""
         if not any(is_web_search_tool_responses(tool) for tool in tools):
@@ -1146,7 +1164,7 @@ class WebSearchInterceptionLogger(CustomLogger):
             **_responses_tool_choice_naming_litellm_web_search(kwargs),
         }
 
-        if kwargs.get("stream"):
+        if kwargs.get("stream") and not streaming_bridge:
             verbose_logger.debug("WebSearchInterception: deployment hook converting stream=True to stream=False")
             return as_converted_stream(converted_kwargs, WEBSEARCH_INTERCEPTION_PREFIX)
 
@@ -1312,7 +1330,7 @@ class WebSearchInterceptionLogger(CustomLogger):
 
         if kwargs.get("stream") and not (
             self.live_streaming
-            and _uses_native_messages_streaming(
+            and _uses_live_search_streaming(
                 model=model,
                 kwargs=kwargs,  # pyright: ignore[reportUnknownArgumentType]  # async_pre_request_hook receives untyped dict kwargs
                 call_type=CallTypes.anthropic_messages,
@@ -1714,7 +1732,7 @@ class WebSearchInterceptionLogger(CustomLogger):
         return tuple(
             block
             for tool_call, outcome in zip(tool_calls, search_outcomes, strict=True)
-            for block in WebSearchInterceptionLogger._native_result_pair(
+            for block in WebSearchInterceptionLogger.native_result_pair(
                 query=WebSearchInterceptionLogger._tool_call_query(tool_call),
                 outcome=outcome,
             )
@@ -1729,7 +1747,7 @@ class WebSearchInterceptionLogger(CustomLogger):
         return query if isinstance(query, str) else ""
 
     @staticmethod
-    def _native_result_pair(
+    def native_result_pair(
         query: str,
         outcome: SearchOutcome,
     ) -> tuple[Mapping[str, object], Mapping[str, object]]:
@@ -2168,7 +2186,7 @@ class WebSearchInterceptionLogger(CustomLogger):
         self, tool_calls: Sequence[Mapping[str, object]], kwargs: Mapping[str, object], capped: bool
     ) -> tuple[SearchOutcome, ...]:
         if capped:
-            return tuple(_SEARCH_LIMIT_REACHED for _ in tool_calls)
+            return tuple(SEARCH_LIMIT_REACHED for _ in tool_calls)
         search_results: Final = await asyncio.gather(
             *(self._search_tool_input(tool_call.get("input"), kwargs) for tool_call in tool_calls),
             return_exceptions=True,
@@ -2674,15 +2692,10 @@ class WebSearchInterceptionLogger(CustomLogger):
             **_kept_allowed_tools_tool_choice(chat_params),
         }
         tool_params: Final = (
-            _without_tool_only_chat_params(
-                self._final_followup_tool_params(
-                    tools_param,
-                    chat_params.get("tool_choice"),
-                    is_web_search_tool_chat_completion,
-                    "none",
-                    "auto",
-                    _accepts_tool_choice_none(full_model_name, kwargs.get("custom_llm_provider")),
-                )
+            self.final_chat_followup_tool_params(
+                tools_param,
+                chat_params.get("tool_choice"),
+                accepts_no_tools_choice=_accepts_tool_choice_none(full_model_name, kwargs.get("custom_llm_provider")),
             )
             if capped
             else ({} if tools_param is None else {"tools": tools_param})
