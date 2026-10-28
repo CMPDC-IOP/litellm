@@ -85,7 +85,10 @@ from litellm.litellm_core_utils.core_helpers import (
     subscript,
     without,
 )
-from litellm.litellm_core_utils.get_llm_provider_logic import is_registered_custom_provider
+from litellm.litellm_core_utils.get_llm_provider_logic import (
+    is_registered_custom_provider,
+    resolve_model_and_provider_for_metadata,
+)
 from litellm.litellm_core_utils.internal_call_metadata import is_unbilled_non_inference_call_from_params
 from litellm.litellm_core_utils.service_tier_utils import (
     get_service_tier_from_standard_logging_payload,
@@ -627,6 +630,31 @@ def _get_proxy_llm_router() -> Router | None:
     except Exception:
         return None
     return llm_router
+
+
+def _deployment_state_provider(model: str, custom_llm_provider: str | None) -> str:
+    try:
+        return resolve_model_and_provider_for_metadata(model=model, custom_llm_provider=custom_llm_provider)[1]
+    except litellm.exceptions.BadRequestError:
+        return ""
+
+
+def _deployment_state_series(
+    litellm_model_name: object, model_id: object, api_base: object, api_provider: object
+) -> DeploymentStateSeries:
+    from litellm.litellm_core_utils.litellm_logging import mask_api_base_credentials
+
+    router: Final = _get_proxy_llm_router() if model_id else None
+    deployment: Final = router.registry().deployment(model_id) if router is not None and model_id else None
+    if deployment is None:
+        return DeploymentStateSeries(litellm_model_name, model_id, api_base, api_provider)
+    params: Final = deployment.litellm_params
+    return DeploymentStateSeries(
+        deployment.model_name,
+        model_id,
+        mask_api_base_credentials(litellm.get_api_base(model=params.model, optional_params=params) or ""),
+        _deployment_state_provider(params.model, params.custom_llm_provider),
+    )
 
 
 _CALLER_CREDENTIAL_FIELDS: Final = frozenset(
@@ -4867,7 +4895,8 @@ class PrometheusLogger(CustomLogger):
         api_provider: object,
     ):
         self._deployment_state_tracker.healthy(
-            DeploymentStateSeries(litellm_model_name, model_id, api_base, api_provider), _LOGGED_REQUEST_SENT_AT.get()
+            _deployment_state_series(litellm_model_name, model_id, api_base, api_provider),
+            _LOGGED_REQUEST_SENT_AT.get(),
         )
 
     def _set_deployment_state_after_failure(
@@ -4892,7 +4921,7 @@ class PrometheusLogger(CustomLogger):
         api_provider: object,
     ):
         self._deployment_state_tracker.partial_outage(
-            DeploymentStateSeries(litellm_model_name, model_id, api_base, api_provider)
+            _deployment_state_series(litellm_model_name, model_id, api_base, api_provider)
         )
 
     def set_deployment_complete_outage(
@@ -4905,7 +4934,7 @@ class PrometheusLogger(CustomLogger):
     ) -> int:
         """Writes 2 on the cooled-down series and returns the report ``set_deployment_cooldown_time`` takes."""
         return self._deployment_state_tracker.complete_outage(
-            DeploymentStateSeries(litellm_model_name, model_id, api_base, api_provider),
+            _deployment_state_series(litellm_model_name, model_id, api_base, api_provider),
             served_while_cooling=served_while_cooling,
         )
 
