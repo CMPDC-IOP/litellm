@@ -169,7 +169,7 @@ import {
   registerBaseUrlGetter,
   registerErrorHandler,
 } from "@/lib/http/runtime";
-import { serverRootPath, setServerRootPath } from "@/lib/serverRootPath";
+import { getUiConfigPath, serverRootPath, setServerRootPath } from "@/lib/serverRootPath";
 
 export { serverRootPath };
 
@@ -592,8 +592,9 @@ export const makeModelGroupPublic = async (accessToken: string, modelGroups: str
 
 export const getUiConfig = async () => {
   const controlPlaneOrigin = controlPlaneProxyOrigin();
+  const uiConfigPath = getUiConfigPath();
   if (controlPlaneOrigin) {
-    const response = await globalThis.fetch("/litellm/.well-known/litellm-ui-config", {
+    const response = await globalThis.fetch(uiConfigPath, {
       credentials: "omit",
       redirect: "error",
     });
@@ -623,9 +624,7 @@ export const getUiConfig = async () => {
       })();
   runtimeBackendBaseUrl = runtimeBackendUrl;
   const discoveryBaseUrl = defaultProxyBaseUrl ?? runtimeBackendUrl;
-  const url = discoveryBaseUrl
-    ? `${discoveryBaseUrl}/litellm/.well-known/litellm-ui-config`
-    : `/litellm/.well-known/litellm-ui-config`;
+  const url = discoveryBaseUrl ? `${discoveryBaseUrl}${uiConfigPath}` : uiConfigPath;
   const response = await fetch(url);
   const jsonData: LiteLLMWellKnownUiConfig = await response.json();
   /**
