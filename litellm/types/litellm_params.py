@@ -455,6 +455,7 @@ class AgenticLoopState:
     websearch_converted_stream: bool | None = field(
         default=None, metadata=wire("_websearch_interception_converted_stream")
     )
+    websearch_from_options: bool | None = field(default=None, metadata=wire("_websearch_interception_from_options"))
     websearch_provider_stream_options: Mapping[str, object] | None = field(
         default=None, metadata=wire("_websearch_interception_provider_stream_options")
     )

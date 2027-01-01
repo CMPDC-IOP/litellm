@@ -54,6 +54,7 @@ from litellm.litellm_core_utils.allowed_tools_tool_choice import (
 from litellm.litellm_core_utils.core_helpers import (
     allowed_openai_param_names,
     drops_unsupported_params,
+    normalize_drop_params,
     qualify_provider_stripped_model,
 )
 from litellm.litellm_core_utils.fallback_utils import uses_fallbacks
@@ -74,12 +75,14 @@ from litellm.llms.bedrock.common_utils import get_bedrock_chat_config
 from litellm.responses.bridge_check import (
     bridge_reasoning_effort,
     chat_completion_ends_in_responses_api,
+    chat_request_ends_in_responses_api,
     str_keyed_mapping,
 )
 from litellm.types.integrations.custom_logger import (
     CHAT_COMPLETION_AGENTIC_SURFACE,
     RESPONSES_AGENTIC_SURFACE,
     WEBSEARCH_CONVERTED_STREAM_KEY,
+    WEBSEARCH_FROM_OPTIONS_KEY,
     WEBSEARCH_INTERCEPTION_PREFIX,
     WEBSEARCH_PROVIDER_STREAM_OPTIONS_KEY,
     WEBSEARCH_STREAM_OPTIONS_KEY,
@@ -505,9 +508,9 @@ def _optional_str(value: object) -> str | None:
     return value if isinstance(value, str) else None
 
 
-def _deployment_drops_web_search_options(kwargs: Mapping[str, object]) -> bool:
+def _deployment_drops_param(kwargs: Mapping[str, object], param: str) -> bool:
     additional_drop_params: Final = kwargs.get("additional_drop_params")
-    return isinstance(additional_drop_params, (list, tuple)) and "web_search_options" in additional_drop_params
+    return isinstance(additional_drop_params, (list, tuple)) and param in additional_drop_params
 
 
 def _model_accepts_param(param: str, kwargs: Mapping[str, object], model: str, custom_llm_provider: str) -> bool:
@@ -530,7 +533,7 @@ def _model_accepts_param(param: str, kwargs: Mapping[str, object], model: str, c
 def _web_search_options_pass_the_param_check(
     kwargs: Mapping[str, object], model: str, custom_llm_provider: str
 ) -> bool:
-    return not _deployment_drops_web_search_options(kwargs) and _model_accepts_param(
+    return not _deployment_drops_param(kwargs, "web_search_options") and _model_accepts_param(
         "web_search_options", kwargs, model, custom_llm_provider
     )
 
@@ -590,8 +593,10 @@ def _tool_choice_leaves_room_for_a_search(tool_choice: object) -> bool:
 
 
 def _request_rules_out_an_added_search(kwargs: Mapping[str, object]) -> bool:
-    return _deployment_drops_web_search_options(kwargs) or not _tool_choice_leaves_room_for_a_search(
-        kwargs.get("tool_choice")
+    return (
+        _deployment_drops_param(kwargs, "web_search_options")
+        or not _tool_choice_leaves_room_for_a_search(kwargs.get("tool_choice"))
+        or web_search_was_denied(kwargs)
     )
 
 
@@ -602,7 +607,7 @@ def _streams_or_drops_unsupported_params(kwargs: Mapping[str, object]) -> bool:
 def _read_the_streamed_provider_answer(
     kwargs: Mapping[str, object], custom_llm_provider: str
 ) -> Mapping[str, Mapping[str, object]]:
-    if not kwargs.get("stream"):
+    if not kwargs.get("stream") or custom_llm_provider == LlmProviders.HOSTED_VLLM.value:
         return {}
     reports_usage: Final = _model_accepts_param(
         "stream_options", kwargs, _optional_str(kwargs.get("model")) or "", custom_llm_provider
@@ -638,19 +643,30 @@ def _groq_answers_in_json(kwargs: Mapping[str, object], custom_llm_provider: str
 def _needs_interception_to_search_through_web_search_options(
     kwargs: Mapping[str, object], custom_llm_provider: str
 ) -> bool:
-    if (
-        _request_rules_out_an_added_search(kwargs)
-        or _hands_the_request_to_another_model(kwargs)
-        or web_search_was_denied(kwargs)
-    ):
-        return False
+    options: Final = kwargs.get("web_search_options")
     model: Final = _optional_str(kwargs.get("model"))
     if (
-        kwargs.get("web_search_options") is None
+        options is None
         or model is None
         or custom_llm_provider in _PROVIDERS_VERIFIED_TO_SEARCH_THROUGH_WEB_SEARCH_OPTIONS
     ):
         return False
+    if _request_rules_out_an_added_search(kwargs) or _hands_the_request_to_another_model(kwargs):
+        return False
+    if custom_llm_provider == LlmProviders.HOSTED_VLLM.value:
+        if (
+            options != {}
+            or _deployment_drops_param(kwargs, "tools")
+            or normalize_drop_params(kwargs.get("drop_params"))
+        ):
+            return False
+        extra_body: Final = _as_str_mapping(kwargs.get("extra_body")) or {}
+        overrides_search: Final = (
+            "tools" in extra_body
+            or "web_search_options" in extra_body
+            or extra_body.get("tool_choice") not in (None, "auto")
+        )
+        return not overrides_search and not chat_request_ends_in_responses_api(kwargs)
     if _streams_or_drops_unsupported_params(kwargs) and (
         _groq_answers_in_json(kwargs, custom_llm_provider)
         or not _model_can_call_the_search_tool(kwargs, model, custom_llm_provider)
@@ -687,12 +703,13 @@ def _reasoning_effort_the_deployment_is_sent(
 
 
 def _with_web_search_options_as_a_web_search_tool(
-    kwargs: Mapping[str, object], tools: Sequence[Mapping[str, object]]
+    kwargs: Mapping[str, object], tools: Sequence[Mapping[str, object]], *, bill_added_search_together: bool = False
 ) -> Mapping[str, object]:
     already_searches: Final = any(is_chat_completion_request_web_search_tool(tool) for tool in tools)
     return {
         **{key: value for key, value in kwargs.items() if key != "web_search_options"},
         "tools": [*tools] if already_searches else [*tools, {"type": "web_search"}],
+        **({WEBSEARCH_FROM_OPTIONS_KEY: True} if bill_added_search_together and not already_searches else {}),
     }
 
 
@@ -758,7 +775,7 @@ class WebSearchInterceptionLogger(CustomLogger):
         self.live_streaming: Final = live_streaming
         self._request_has_websearch = False  # Track if current request has web search
 
-    def _intercepts(self, custom_llm_provider: str) -> bool:
+    def intercepts_provider(self, custom_llm_provider: str) -> bool:
         return _EVERY_PROVIDER in self.enabled_providers or custom_llm_provider in self.enabled_providers
 
     @staticmethod
@@ -903,7 +920,7 @@ class WebSearchInterceptionLogger(CustomLogger):
 
         # Check if provider is in enabled list
         provider_str: Final = custom_llm_provider or ""
-        if not self._intercepts(provider_str):
+        if not self.intercepts_provider(provider_str):
             return None
 
         # Only short-circuit for providers whose Anthropic Messages agentic loop
@@ -1031,7 +1048,7 @@ class WebSearchInterceptionLogger(CustomLogger):
                 _, custom_llm_provider, _, _ = litellm.get_llm_provider(model=call_kwargs_view["model"])
             except Exception:
                 custom_llm_provider = ""
-        if not self._intercepts(custom_llm_provider):
+        if not self.intercepts_provider(custom_llm_provider):
             return None
 
         tools: Final[Sequence[dict[str, object]] | None] = kwargs.get("tools")
@@ -1043,7 +1060,11 @@ class WebSearchInterceptionLogger(CustomLogger):
             if await self._adds_a_search_for_web_search_options(kwargs, custom_llm_provider):
                 return await self.async_pre_call_deployment_hook(
                     {
-                        **_with_web_search_options_as_a_web_search_tool(kwargs, tools or ()),
+                        **_with_web_search_options_as_a_web_search_tool(
+                            kwargs,
+                            tools or (),
+                            bill_added_search_together=custom_llm_provider != LlmProviders.HOSTED_VLLM.value,
+                        ),
                         **_read_the_streamed_provider_answer(kwargs, custom_llm_provider),
                     },
                     call_type,
@@ -1102,7 +1123,7 @@ class WebSearchInterceptionLogger(CustomLogger):
         )
 
         if kwargs.get("stream") and not (
-            self.live_streaming
+            (self.live_streaming or call_type == CallTypes.acompletion)
             and _uses_live_search_streaming(
                 model=call_kwargs_view["model"],
                 kwargs=converted_kwargs,
@@ -1271,7 +1292,7 @@ class WebSearchInterceptionLogger(CustomLogger):
             self.enabled_providers,
         )
 
-        if not self._intercepts(custom_llm_provider):
+        if not self.intercepts_provider(custom_llm_provider):
             verbose_logger.debug(
                 "WebSearchInterception: Skipping - provider %s not in %s", custom_llm_provider, self.enabled_providers
             )
@@ -1384,7 +1405,7 @@ class WebSearchInterceptionLogger(CustomLogger):
         # Check if provider should be intercepted
         # Note: custom_llm_provider is already normalized by get_llm_provider()
         # (e.g., "bedrock/invoke/..." -> "bedrock")
-        if not self._intercepts(custom_llm_provider):
+        if not self.intercepts_provider(custom_llm_provider):
             verbose_logger.debug(
                 "WebSearchInterception: Skipping provider %s (not in enabled list: %s)",
                 custom_llm_provider,
@@ -1482,7 +1503,7 @@ class WebSearchInterceptionLogger(CustomLogger):
         verbose_logger.debug("WebSearchInterception: Response type: %s", type(response))
 
         # Check if provider should be intercepted
-        if not self._intercepts(custom_llm_provider):
+        if not self.intercepts_provider(custom_llm_provider):
             verbose_logger.debug(
                 "WebSearchInterception: Skipping provider %s (not in enabled list: %s)",
                 custom_llm_provider,
@@ -1537,7 +1558,7 @@ class WebSearchInterceptionLogger(CustomLogger):
             "WebSearchInterception: Responses hook called! provider=%s, stream=%s", custom_llm_provider, stream
         )
 
-        if not self._intercepts(custom_llm_provider):
+        if not self.intercepts_provider(custom_llm_provider):
             verbose_logger.debug(
                 "WebSearchInterception: Skipping provider %s (not in enabled list: %s)",
                 custom_llm_provider,
@@ -1850,7 +1871,7 @@ class WebSearchInterceptionLogger(CustomLogger):
             run_agentic_loop=True,
             request_patch=request_patch,
             metadata={"tool_type": "websearch", "response_format": response_format},
-            bills_every_round=True,
+            bills_every_round=kwargs.get(WEBSEARCH_FROM_OPTIONS_KEY) is True,
         )
 
     async def async_build_responses_agentic_loop_plan(

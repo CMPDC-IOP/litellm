@@ -438,7 +438,7 @@ def streaming_search_callback(
         (
             callback
             for callback in litellm.callbacks
-            if isinstance(callback, WebSearchInterceptionLogger) and provider in callback.enabled_providers
+            if isinstance(callback, WebSearchInterceptionLogger) and callback.intercepts_provider(provider)
         ),
         None,
     )

@@ -1570,6 +1570,160 @@ _INVOKE_CLAUDE: Final = "bedrock/invoke/us.anthropic.claude-haiku-4-5-20251001-v
 _HOSTED_SEARCH: Final = {"type": "web_search"}
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("provider", "extra_body"),
+    [("hosted_vllm", None), ("*", {"tool_choice": "auto", "chat_template_kwargs": {"fixture": True}})],
+)
+async def test_hosted_vllm_empty_search_options_stream_search_with_client_tools(
+    provider: str,
+    extra_body: dict[str, object] | None,
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+    perplexity_search: respx.Route,
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", True)
+    monkeypatch.setattr(litellm, "callbacks", [WebSearchInterceptionLogger(enabled_providers=[provider])])
+    search_call: Final = {
+        "index": 0,
+        "id": "call_search",
+        "type": "function",
+        "function": {"name": SEARCH_TOOL_NAME, "arguments": '{"query":"latest ai news"}'},
+    }
+    model: Final = respx_mock.post("https://fixture.invalid/v1/chat/completions").mock(
+        side_effect=[
+            httpx.Response(
+                200,
+                headers={"content-type": "text/event-stream"},
+                content=_chat_sse(delta) + _chat_sse({}, finish) + b"data: [DONE]\n\n",
+            )
+            for delta, finish in (({"tool_calls": [search_call]}, "tool_calls"), ({"content": FINAL_ANSWER}, "stop"))
+        ]
+    )
+
+    stream: Final = await litellm.acompletion(
+        model="hosted_vllm/test-model",
+        api_base="https://fixture.invalid/v1",
+        api_key="fixture",
+        messages=NEWS_QUESTION,
+        tools=[WEATHER_FUNCTION_TOOL],
+        web_search_options={},
+        extra_body=extra_body,
+        stream=True,
+    )
+    choices: Final = [chunk.choices[0] async for chunk in stream if chunk.choices]
+
+    requests: Final = request_bodies(model)
+    for body in requests:
+        assert body["stream"] is True
+        assert offered_tool_names(body) == ["get_weather", SEARCH_TOOL_NAME]
+        assert body["tools"][0] == WEATHER_FUNCTION_TOOL
+        assert body.get("tool_choice", "auto") == "auto"
+        assert "web_search_options" not in body
+    assert [body["query"] for body in request_bodies(perplexity_search)] == ["latest ai news"]
+    assert len(requests) == 2
+    assert requests[1]["messages"][-1]["tool_call_id"] == "call_search"
+    assert "AI news" in requests[1]["messages"][-1]["content"]
+    assert "".join(choice.delta.content or "" for choice in choices) == FINAL_ANSWER
+    assert all(not choice.delta.tool_calls for choice in choices)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "extra_body",
+    [
+        {"tool_choice": "required"},
+        {"tool_choice": "none"},
+        {"tools": [{"type": "function", "function": {"name": "lookup"}}]},
+        {"web_search_options": {"search_context_size": "high"}},
+    ],
+    ids=["required", "none", "replacement tools", "nonempty search options"],
+)
+async def test_hosted_vllm_empty_search_options_respect_extra_body_overrides(
+    extra_body: dict[str, object],
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+    fresh_http_clients: None,
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", True)
+    monkeypatch.setattr(litellm, "callbacks", [WebSearchInterceptionLogger(enabled_providers=["hosted_vllm"])])
+    model: Final = respx_mock.post("https://fixture.invalid/v1/chat/completions").respond(
+        headers={"content-type": "text/event-stream"},
+        content=_chat_sse({"content": FINAL_ANSWER}) + _chat_sse({}, "stop") + b"data: [DONE]\n\n",
+    )
+
+    stream: Final = await litellm.acompletion(
+        model="hosted_vllm/test-model",
+        api_base="https://fixture.invalid/v1",
+        api_key="fixture",
+        messages=NEWS_QUESTION,
+        tools=[WEATHER_FUNCTION_TOOL],
+        web_search_options={},
+        extra_body=extra_body,
+        stream=True,
+    )
+    _ = [chunk async for chunk in stream]
+
+    (body,) = request_bodies(model)
+    assert body["tools"] == extra_body.get("tools", [WEATHER_FUNCTION_TOOL])
+    assert body.get("tool_choice") == extra_body.get("tool_choice")
+    assert body["web_search_options"] == extra_body.get("web_search_options", {})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("existing", [[], [_HOSTED_SEARCH], [get_litellm_web_search_tool_openai()]])
+async def test_hosted_vllm_empty_search_options_offer_one_search_alongside_client_tools(
+    existing: list[dict[str, object]],
+) -> None:
+    tools: Final = [WEATHER_FUNCTION_TOOL, *existing]
+    request: Final = {
+        "model": "hosted_vllm/test-model",
+        "web_search_options": {},
+        "tool_choice": "auto",
+        "tools": tools,
+    }
+    logger: Final = WebSearchInterceptionLogger(enabled_providers=["hosted_vllm"])
+    converted: Final = await logger.async_pre_call_deployment_hook(request, CallTypes.acompletion)
+
+    assert converted is not None
+    assert offered_tool_names(converted) == ["get_weather", SEARCH_TOOL_NAME]
+    assert converted["tool_choice"] == "auto"
+    assert "web_search_options" not in converted
+    assert tools == [WEATHER_FUNCTION_TOOL, *existing]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "params",
+    [
+        {"web_search_options": None},
+        {"web_search_options": {"search_context_size": "high"}},
+        {"additional_drop_params": ["web_search_options"]},
+        {"additional_drop_params": ["tools"]},
+        {"drop_params": True},
+        {"tool_choice": "none"},
+        {"tool_choice": "required"},
+        {"tool_choice": {"type": "function", "function": {"name": "get_weather"}}},
+        {"fallbacks": ["hosted_vllm/other"]},
+        {"context_window_fallback_dict": {"hosted_vllm/test-model": "hosted_vllm/other"}},
+        {"model": "hosted_vllm/responses/test-model"},
+    ],
+)
+async def test_hosted_vllm_leaves_requests_outside_empty_search_interception_unchanged(
+    monkeypatch: pytest.MonkeyPatch, params: dict[str, object]
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", True)
+    request: Final = {
+        "model": "hosted_vllm/test-model",
+        "web_search_options": {},
+        "stream": True,
+        "tools": [WEATHER_FUNCTION_TOOL],
+        **params,
+    }
+    logger: Final = WebSearchInterceptionLogger(enabled_providers=["hosted_vllm"])
+    assert await logger.async_pre_call_deployment_hook(request, CallTypes.acompletion) is None
+
+
 def _bedrock_replies(
     content_of_each_turn: tuple[tuple[str, Mapping[str, object]], ...], converse: bool
 ) -> list[httpx.Response]:
@@ -1863,6 +2017,29 @@ async def test_a_web_search_options_request_bills_the_call_that_asked_for_the_se
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+async def test_explicit_search_tool_keeps_per_round_billing_with_web_search_options(
+    stream: bool, outcome_recorder: _OutcomeRecorder, respx_mock: respx.MockRouter
+):
+    model: Final = _CONVERSE_CLAUDE
+    claude: Final = (_claude_streaming_on_bedrock if stream else _claude_on_bedrock)(respx_mock, model)
+    response: Final = await litellm.acompletion(
+        model=model,
+        messages=NEWS_QUESTION,
+        aws_region_name="us-east-1",
+        tools=[_HOSTED_SEARCH],
+        web_search_options={},
+        stream=stream,
+    )
+    if stream:
+        assert [chunk async for chunk in response]
+    prices: Final = litellm.get_model_info(model)
+    one_call: Final = 5 * prices["input_cost_per_token"] + 5 * prices["output_cost_per_token"]
+    assert await _settled(outcome_recorder) == [("success", 10, pytest.approx(one_call))] * 2
+    assert claude.call_count == 2
+
+
+@pytest.mark.asyncio
 async def test_a_streamed_web_search_options_request_bills_the_usage_the_provider_reports_when_the_caller_asks_for_none(
     outcome_recorder: _OutcomeRecorder, respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
 ):
@@ -1995,6 +2172,17 @@ async def _web_search_options_request_after_tool_permission(
         data={"model": _CONVERSE_CLAUDE, "messages": NEWS_QUESTION, "web_search_options": {}, "metadata": {}},
         call_type="acompletion",
     )
+
+
+@pytest.mark.asyncio
+async def test_hosted_vllm_empty_search_options_respect_tool_permission_denial(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(litellm, "drop_params", True)
+    denied: Final = await _web_search_options_request_after_tool_permission(
+        [{"id": "no_search", "tool_type": "^web_search$", "decision": "deny"}], "rewrite"
+    )
+    request: Final = {**denied, "model": "hosted_vllm/test-model", "stream": True, "tools": [WEATHER_FUNCTION_TOOL]}
+    logger: Final = WebSearchInterceptionLogger(enabled_providers=["hosted_vllm"])
+    assert await logger.async_pre_call_deployment_hook(request, CallTypes.acompletion) is None
 
 
 @pytest.mark.asyncio

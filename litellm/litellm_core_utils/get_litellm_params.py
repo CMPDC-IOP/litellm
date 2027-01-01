@@ -9,6 +9,7 @@ from pydantic import TypeAdapter, ValidationError
 from litellm.constants import CONTROL_OPTIONS_KEY, SENT_SESSION_ID_PARAM_KEY
 from litellm.litellm_core_utils.core_helpers import SupportsGet, normalize_drop_params, require_get
 from litellm.llms.openai.data_residency import infer_openai_data_residency
+from litellm.types.integrations.custom_logger import WEBSEARCH_FROM_OPTIONS_KEY
 from litellm.types.litellm_params import MAX_CONTROL_INT_DIGITS, ControlOptions
 from litellm.types.router import CustomPricingLiteLLMParams
 from litellm.types.utils import provider_oauth_litellm_params
@@ -36,7 +37,13 @@ AWS_CREDENTIAL_KWARGS_KEYS: Final = frozenset(
 PROVIDER_AFFINITY_HEADER_KWARG_KEY: Final = "provider_affinity_header"
 AGENTIC_LOOP_TOOL_CHOICE_KEY: Final = "_agentic_loop_tool_choice"
 AGENTIC_LOOP_CONTROL_KWARGS_KEYS: Final = frozenset(
-    {"_agentic_loop_depth", "_agentic_loop_fingerprints", "max_agentic_loops", AGENTIC_LOOP_TOOL_CHOICE_KEY}
+    {
+        "_agentic_loop_depth",
+        "_agentic_loop_fingerprints",
+        "max_agentic_loops",
+        AGENTIC_LOOP_TOOL_CHOICE_KEY,
+        WEBSEARCH_FROM_OPTIONS_KEY,
+    }
 )
 OAUTH_TOKEN_EXCHANGE_KWARGS_KEYS: Final = frozenset(
     {
